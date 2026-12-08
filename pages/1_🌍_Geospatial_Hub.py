@@ -113,6 +113,21 @@ if "selected_offset_wells" not in st.session_state or st.session_state.selected_
     )
 
 
+def _is_valid_lat_lon(lat: object, lon: object) -> bool:
+    """Return True if lat/lon represent finite WGS84 coordinates."""
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(lat_f)
+        and math.isfinite(lon_f)
+        and -90.0 <= lat_f <= 90.0
+        and -180.0 <= lon_f <= 180.0
+    )
+
+
 # Helper to compute points along a spherical circle for radius visualization
 def get_circle_coordinates(lat: float, lon: float, radius_km: float, num_points: int = 72):
     angles = np.linspace(0, 2 * np.pi, num_points)
@@ -164,16 +179,28 @@ with col_left:
 
     with st.form(key="spatial_scan_form"):
         st.markdown("**📍 Target Wellhead Location**")
+        safe_lat = float(st.session_state.target_lat) if _is_valid_lat_lon(st.session_state.target_lat, 0.0) else 19.4215
+        safe_lon = float(st.session_state.target_lon) if _is_valid_lat_lon(0.0, st.session_state.target_lon) else 71.3510
+        try:
+            raw_rad = float(st.session_state.radius_km)
+            safe_radius = min(120.0, max(5.0, raw_rad)) if math.isfinite(raw_rad) else 50.0
+        except (TypeError, ValueError):
+            safe_radius = 50.0
+
         input_lat = st.number_input(
             "Target Latitude (°N)",
-            value=float(st.session_state.target_lat),
+            min_value=-90.0,
+            max_value=90.0,
+            value=safe_lat,
             format="%.5f",
             step=0.005,
             help="WGS84 decimal latitude of the planned/active drilling rig.",
         )
         input_lon = st.number_input(
             "Target Longitude (°E)",
-            value=float(st.session_state.target_lon),
+            min_value=-180.0,
+            max_value=180.0,
+            value=safe_lon,
             format="%.5f",
             step=0.005,
             help="WGS84 decimal longitude of the planned/active drilling rig.",
@@ -182,7 +209,7 @@ with col_left:
             "Proximity Radius (km)",
             min_value=5.0,
             max_value=120.0,
-            value=float(st.session_state.radius_km),
+            value=safe_radius,
             step=5.0,
             help="PostGIS ST_DWithin radial threshold.",
         )
@@ -297,24 +324,44 @@ with col_right:
             options=["Folium GIS (Isolated Sandboxed Frame)", "Plotly Spatial Engine"],
             horizontal=True,
             label_visibility="collapsed",
-            help="Toggle between CSS-isolated Folium Leaflet Map and Plotly Vector Map."
+            help="Toggle between CSS-isolated Folium OpenStreetMap Leaflet Map and Plotly Vector Map."
         )
 
-    target_lat = st.session_state.target_lat
-    target_lon = st.session_state.target_lon
-    radius_km = st.session_state.radius_km
+    raw_lat = st.session_state.get("target_lat", 19.4215)
+    raw_lon = st.session_state.get("target_lon", 71.3510)
+    if not _is_valid_lat_lon(raw_lat, raw_lon):
+        st.warning("Invalid or missing target coordinates detected; defaulting to reference location (19.4215°N, 71.3510°E).")
+        target_lat, target_lon = 19.4215, 71.3510
+    else:
+        target_lat, target_lon = float(raw_lat), float(raw_lon)
+
+    try:
+        radius_km = float(st.session_state.get("radius_km", 50.0))
+        if not math.isfinite(radius_km) or radius_km <= 0:
+            radius_km = 50.0
+    except (TypeError, ValueError):
+        radius_km = 50.0
+
     offset_df = st.session_state.offset_wells
+    if offset_df is not None and not offset_df.empty and {"latitude", "longitude"}.issubset(offset_df.columns):
+        valid_mask = offset_df.apply(lambda r: _is_valid_lat_lon(r.get("latitude"), r.get("longitude")), axis=1)
+        valid_offset_df = offset_df[valid_mask].copy()
+        if len(valid_offset_df) < len(offset_df):
+            st.caption("Some offset wells had missing or invalid coordinates and were omitted from the map.")
+    else:
+        valid_offset_df = pd.DataFrame()
 
     if "Folium" in map_engine:
-        # 1A. Folium Map with Strict CSS & Z-Index Isolation via st.components.v1.html
+        # 1A. Folium Map (OpenStreetMap) with Strict CSS & Z-Index Isolation via st.components.v1.html
         import folium
 
         m_folium = folium.Map(
             location=[target_lat, target_lon],
             zoom_start=9,
-            tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-            attr="CartoDB Dark Matter",
+            tiles="OpenStreetMap",
             zoom_control=True,
+            width="100%",
+            height="370px",
         )
 
         # Proximity Buffer Circle
@@ -342,54 +389,73 @@ with col_right:
         ).add_to(m_folium)
 
         # Discovered Offset Wells Markers
-        if not offset_df.empty:
-            for _, r in offset_df.iterrows():
+        if not valid_offset_df.empty:
+            for _, r in valid_offset_df.iterrows():
+                well_lat = float(r["latitude"])
+                well_lon = float(r["longitude"])
                 pop_content = (
                     f"<div style='font-family:sans-serif; font-size:12px; min-width:140px;'>"
-                    f"<b style='color:#00E5FF; font-size:13px;'>{r['well_name']}</b><br>"
-                    f"<span style='color:#8B949E;'>Distance:</span> <b style='color:#FFFFFF;'>{r['distance_km']} km</b><br>"
+                    f"<b style='color:#00E5FF; font-size:13px;'>{r.get('well_name', 'Unknown Well')}</b><br>"
+                    f"<span style='color:#8B949E;'>Distance:</span> <b style='color:#FFFFFF;'>{r.get('distance_km', 'N/A')} km</b><br>"
                     f"<span style='color:#8B949E;'>Operator:</span> {r.get('operator', 'N/A')}<br>"
                     f"<span style='color:#8B949E;'>Total Depth:</span> {r.get('total_depth_m', 'N/A')} m"
                     f"</div>"
                 )
                 folium.CircleMarker(
-                    location=[r["latitude"], r["longitude"]],
+                    location=[well_lat, well_lon],
                     radius=8,
-                    color="#00E5FF",
+                    color="#00838F",
                     weight=2,
                     fill=True,
                     fill_color="#00E5FF",
                     fill_opacity=0.9,
                     popup=pop_content,
-                    tooltip=f"{r['well_name']} ({r['distance_km']} km away)",
+                    tooltip=f"{r.get('well_name', 'Offset Well')} ({r.get('distance_km', 'N/A')} km away)",
                 ).add_to(m_folium)
 
-        # Isolated Sandboxed HTML Container (Zero Z-Index Bleed)
-        folium_html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <style>
-                html, body {{ margin:0; padding:0; background: #0E1117; overflow: hidden; }}
-                .leaflet-container {{ background: #0E1117 !important; border-radius: 8px; font-family: sans-serif; }}
-                .leaflet-control-zoom {{ border: 1px solid #30363D !important; }}
-                .leaflet-control-zoom a {{ background-color: #1F242D !important; color: #E6EDF3 !important; border-bottom: 1px solid #30363D !important; }}
-                .leaflet-popup-content-wrapper {{ background: #161B22 !important; color: #E6EDF3 !important; border: 1px solid #30363D; border-radius: 6px; }}
-                .leaflet-popup-tip {{ background: #161B22 !important; }}
-            </style>
-        </head>
-        <body>
-            <div style="position: relative; z-index: 1; border-radius: 8px; overflow: hidden; border: 1px solid #30363D;">
-                {m_folium.get_root().render()}
-            </div>
-        </body>
-        </html>
-        """
-        st.components.v1.html(folium_html, height=375)
+        # Inject isolated responsive styling directly into Folium's document head (no nested <html>)
+        m_folium.get_root().header.add_child(
+            folium.Element(
+                """
+                <style>
+                    html, body {
+                        margin: 0;
+                        padding: 0;
+                        width: 100%;
+                        height: 100%;
+                        background: #0E1117;
+                        overflow: hidden;
+                    }
+                    .folium-map, .leaflet-container {
+                        width: 100% !important;
+                        height: 370px !important;
+                        border-radius: 8px;
+                        border: 1px solid #30363D;
+                        box-sizing: border-box;
+                        font-family: sans-serif;
+                        z-index: 1;
+                    }
+                    .leaflet-control-zoom { border: 1px solid #30363D !important; }
+                    .leaflet-control-zoom a {
+                        background-color: #1F242D !important;
+                        color: #E6EDF3 !important;
+                        border-bottom: 1px solid #30363D !important;
+                    }
+                    .leaflet-popup-content-wrapper {
+                        background: #161B22 !important;
+                        color: #E6EDF3 !important;
+                        border: 1px solid #30363D;
+                        border-radius: 6px;
+                    }
+                    .leaflet-popup-tip { background: #161B22 !important; }
+                </style>
+                """
+            )
+        )
+        st.components.v1.html(m_folium.get_root().render(), height=375, scrolling=False)
 
     else:
-        # 1B. 2D Interactive Proximity Map (Plotly Mapbox) with Transparent Backgrounds
+        # 1B. 2D Interactive Proximity Map (Plotly OpenStreetMap) with Transparent Backgrounds
         fig_map = go.Figure()
         ScatterMapClass = getattr(go, "Scattermap", getattr(go, "Scattermapbox", None))
         map_kwarg = "map" if hasattr(go, "Scattermap") else "mapbox"
@@ -406,29 +472,29 @@ with col_right:
             )
         )
 
-        if not offset_df.empty:
+        if not valid_offset_df.empty:
             hover_texts = [
-                f"<b>{r['well_name']}</b><br>"
-                f"Distance: {r['distance_km']} km<br>"
-                f"Total Depth: {r['total_depth_m']} m<br>"
+                f"<b>{r.get('well_name', 'Unknown Well')}</b><br>"
+                f"Distance: {r.get('distance_km', 'N/A')} km<br>"
+                f"Total Depth: {r.get('total_depth_m', 'N/A')} m<br>"
                 f"Operator: {r.get('operator', 'N/A')}<br>"
                 f"Status: {r.get('status', 'N/A')}"
-                for _, r in offset_df.iterrows()
+                for _, r in valid_offset_df.iterrows()
             ]
 
             fig_map.add_trace(
                 ScatterMapClass(
-                    lat=offset_df["latitude"],
-                    lon=offset_df["longitude"],
+                    lat=valid_offset_df["latitude"].astype(float),
+                    lon=valid_offset_df["longitude"].astype(float),
                     mode="markers+text",
                     marker=dict(
                         size=14,
                         color="#00E5FF",
                         opacity=0.95,
                     ),
-                    text=offset_df["well_name"],
+                    text=valid_offset_df["well_name"],
                     textposition="top right",
-                    textfont=dict(size=11, color="#F0F6FC"),
+                    textfont=dict(size=11, color="#0E1117"),
                     hovertext=hover_texts,
                     hoverinfo="text",
                     name="Discovered Offset Wells",
@@ -455,7 +521,7 @@ with col_right:
         )
 
         map_config = {
-            "style": "carto-darkmatter",
+            "style": "open-street-map",
             "center": dict(lat=target_lat, lon=target_lon),
             "zoom": 9.5,
         }
